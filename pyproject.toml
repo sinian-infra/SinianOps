@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sinian-ops"
+version = "0.1.0"
+description = "Standalone high-performance GPU/PPU operator library (12-bit PRMT-LUT8 BF16 Dense & MoE, extensible across precision formats and kernel families)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [{ name = "Sinian Infra" }]
+keywords = ["gemm", "ppu", "sail", "bf16", "moe", "llm", "inference", "kernels"]
+classifiers = [
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["torch>=2.1"]
+
+[project.urls]
+Homepage = "https://github.com/sinian-infra/SinianOps"
+Repository = "https://github.com/sinian-infra/SinianOps"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["sinian_ops*"]
+
+[tool.setuptools.package-data]
+sinian_ops = ["csrc/*.cu", "csrc/*.cuh", "csrc/*/*.cu", "csrc/*/*.cuh"]
