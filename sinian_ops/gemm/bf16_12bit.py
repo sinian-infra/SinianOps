@@ -153,7 +153,7 @@ def supports_dense_shape(n: int, k: int) -> bool:
 
 def max_dense_batch(n: int, k: int, *, has_bias: bool = False) -> int:
     """Zero-regression decode batch upper bound by matrix size."""
-    if n >= 16384:
+    if n >= 32768:
         return 64
     if has_bias:
         return 16
@@ -316,6 +316,11 @@ def gemm_bf16_w12bit(
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
         and out.data_ptr() % 16 == 0
+        and out.untyped_storage().data_ptr() != x2d.untyped_storage().data_ptr()
+        and (
+            bias is None
+            or out.untyped_storage().data_ptr() != bias.untyped_storage().data_ptr()
+        )
     ):
         dst = out
     else:
