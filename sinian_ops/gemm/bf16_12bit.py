@@ -25,6 +25,7 @@ DEFAULT_MAX_ABS_DROP_ERR = 1e-3
 _CU_PATH = csrc_path("gemm", "bf16_12bit_dense.cu")
 
 
+@torch.no_grad()
 def verify_12bit_accuracy(
     weight: torch.Tensor,
     *,
@@ -187,6 +188,7 @@ def _ensure_scratch_buffers(n_pad: int, k: int, device: torch.device) -> None:
     _get_sk_dummy_buf(device)
 
 
+@torch.no_grad()
 def pack_dense(
     weight: torch.Tensor,
     *,
@@ -236,6 +238,7 @@ def pack_dense(
     return PackedBF16_12Bit(lo=lo, hi=hi, luts=luts, n=n, k=k, n_pad=n_pad)
 
 
+@torch.no_grad()
 def unpack_dense(packed: PackedBF16_12Bit) -> torch.Tensor:
     """Unpack a ``PackedBF16_12Bit`` back into a contiguous ``[N, K]`` BF16 tensor."""
     mod = _get_dense_mod()
@@ -306,8 +309,8 @@ def gemm_bf16_w12bit(
             return None
 
     x2d = x.reshape(m, k).contiguous()
-    if (x2d.data_ptr() % 16) != 0:
-        x2d = x2d.clone(memory_format=torch.contiguous_format)
+    if x2d.data_ptr() % 16 != 0:
+        x2d = x2d.clone()
     if (
         out is not None
         and n_pad == n
@@ -317,6 +320,12 @@ def gemm_bf16_w12bit(
         and out.is_contiguous()
         and out.data_ptr() % 16 == 0
         and out.untyped_storage().data_ptr() != x2d.untyped_storage().data_ptr()
+        and out.untyped_storage().data_ptr()
+        not in (
+            packed.lo.untyped_storage().data_ptr(),
+            packed.hi.untyped_storage().data_ptr(),
+            packed.luts.untyped_storage().data_ptr(),
+        )
         and (
             bias is None
             or out.untyped_storage().data_ptr() != bias.untyped_storage().data_ptr()

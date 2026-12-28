@@ -592,6 +592,12 @@ void unpack_plain_to_bf16_cuda(torch::Tensor lo, torch::Tensor hi,
   TORCH_CHECK(lo.numel() == expected_lo && hi.numel() == expected_hi &&
                   luts.numel() == expected_luts,
               "Packed tensor sizes do not match dst shape");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(lo.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(dst.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(hi.data_ptr()) % 8 == 0 &&
+                  reinterpret_cast<uintptr_t>(luts.data_ptr()) % 8 == 0,
+              "unpack_plain_to_bf16_cuda requires 16-byte aligned lo/dst and "
+              "8-byte aligned hi/luts");
   TORCH_CHECK((num_kt + 3) / 4 <= 65535,
               "(K / 32 + 3) / 4 exceeds CUDA gridDim.y limit (65535)");
   dim3 grid(total_nt, (num_kt + 3) / 4);
@@ -639,6 +645,13 @@ void dense_12bit_generic_cuda(torch::Tensor A, torch::Tensor lo,
                   hi.numel() == total_nt * num_kt * 32 * 8 &&
                   luts.numel() == total_nt * 2,
               "Packed tensor sizes do not match (N, K)");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(A.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(D.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(lo.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(hi.data_ptr()) % 8 == 0 &&
+                  reinterpret_cast<uintptr_t>(luts.data_ptr()) % 8 == 0,
+              "dense_12bit_generic_cuda requires 16-byte aligned A/D/lo and "
+              "8-byte aligned hi/luts");
   const bool k256 = (K % 256 == 0);
   if (sk > 1) {
     int64_t total_k_stages = k256 ? (K / 256) : (K / 128);
@@ -646,9 +659,10 @@ void dense_12bit_generic_cuda(torch::Tensor A, torch::Tensor lo,
                 "Split-K chunks must not exceed total K stages");
     TORCH_CHECK(part.is_cuda() && part.is_contiguous() &&
                     part.dtype() == torch::kFloat32 &&
-                    part.numel() >= static_cast<int64_t>(sk) * M * N,
-                "Split-K scratch buffer must be contiguous FP32 and large "
-                "enough");
+                    part.numel() >= static_cast<int64_t>(sk) * M * N &&
+                    reinterpret_cast<uintptr_t>(part.data_ptr()) % 16 == 0,
+                "Split-K scratch buffer must be 16-byte aligned contiguous "
+                "FP32 and large enough");
     if (k256) {
       if (M <= 16) {
         launch_dense_gen_sk<16, 2, 1, 256, 2, 4>(A, lo, hi, luts, part, D, sk);
