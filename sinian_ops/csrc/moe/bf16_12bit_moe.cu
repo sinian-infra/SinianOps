@@ -41,79 +41,18 @@
 #include <cstring>
 #include <tuple>
 
+#include "bf16_12bit_common.cuh"
+
 namespace {
 
-template <typename KernelFn>
-inline void ensure_max_dynamic_smem(KernelFn kernel, int smem_bytes,
-                                    std::atomic<uint64_t> &device_mask) {
-  int dev = 0;
-  C10_CUDA_CHECK(cudaGetDevice(&dev));
-  uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << dev) : 0ULL;
-  if (bit != 0ULL && (device_mask.load(std::memory_order_relaxed) & bit)) {
-    return;
-  }
-  C10_CUDA_CHECK(cudaFuncSetAttribute(
-      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
-  if (bit != 0ULL) {
-    device_mask.fetch_or(bit, std::memory_order_relaxed);
-  }
-}
+using sinian_ops::detail::build_tile_luts_hdr_kernel;
+using sinian_ops::detail::ensure_max_dynamic_smem;
+using sinian_ops::detail::pack_plain_12bit_kernel;
+using sinian_ops::detail::unpack_plain_to_bf16_kernel;
 
 // ============================================================================
-// 1. Per-16-row-tile HDR 8-entry exp7 LUT builder & 12-bit MMA packers
+// 1. Interleaved W13 (gate/up) 12-bit MMA packer
 // ============================================================================
-__global__ void build_tile_luts_hdr_kernel(const uint16_t *__restrict__ W,
-                                           uint2 *__restrict__ tile_luts,
-                                           int8_t *__restrict__ tile_maps,
-                                           int total_nt, int K) {
-  int nt = blockIdx.x;
-  __shared__ int32_t hist[128];
-  if (threadIdx.x < 128)
-    hist[threadIdx.x] = 0;
-  __syncthreads();
-  const uint16_t *base = W + static_cast<int64_t>(nt) * 16 * K;
-  int total = 16 * K;
-  for (int i = threadIdx.x; i < total; i += blockDim.x) {
-    atomicAdd(&hist[(base[i] >> 8) & 0x7F], 1);
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    int e_max = 0;
-    for (int i = 127; i >= 0; --i) {
-      if (hist[i] > 0) {
-        e_max = i;
-        break;
-      }
-    }
-    int lut[8];
-    int low_cnt = 0;
-    int cut = max(0, e_max - 7);
-    for (int i = 0; i < cut; ++i)
-      low_cnt += hist[i];
-    if (low_cnt > 0) {
-      lut[0] = 0;
-      int lo_e = max(1, e_max - 6);
-      for (int i = 0; i < 7; ++i)
-        lut[1 + i] = lo_e + i;
-    } else {
-      int lo_e = max(0, e_max - 7);
-      for (int i = 0; i < 8; ++i)
-        lut[i] = lo_e + i;
-    }
-    int8_t *tmap = tile_maps + static_cast<int64_t>(nt) * 128;
-    for (int i = 0; i < 128; ++i)
-      tmap[i] = -1;
-    uint32_t l_lo = 0, l_hi = 0;
-    for (int i = 0; i < 8; ++i) {
-      tmap[lut[i]] = static_cast<int8_t>(i);
-      if (i < 4)
-        l_lo |= static_cast<uint32_t>(lut[i]) << (8 * i);
-      else
-        l_hi |= static_cast<uint32_t>(lut[i]) << (8 * (i - 4));
-    }
-    tile_luts[nt] = make_uint2(l_lo, l_hi);
-  }
-}
 
 __global__ void pack_w1_interleaved_kernel(const uint16_t *__restrict__ W,
                                            uint8_t *__restrict__ lo_out,
@@ -185,55 +124,9 @@ __global__ void pack_w1_interleaved_kernel(const uint16_t *__restrict__ W,
   }
 }
 
-__global__ void pack_plain_12bit_kernel(const uint16_t *__restrict__ W,
-                                        uint8_t *__restrict__ lo_out,
-                                        uint8_t *__restrict__ hi_out,
-                                        const int8_t *__restrict__ tile_maps,
-                                        int total_nt, int K) {
-  int nt = blockIdx.x, kt = blockIdx.y, lane = threadIdx.x;
-  int r = lane >> 2, c = lane & 3;
-  const int8_t *tmap = tile_maps + static_cast<int64_t>(nt) * 128;
-  int num_kt = K >> 5;
-  int64_t tile_idx = static_cast<int64_t>(nt) * num_kt + kt;
-  const uint16_t *tile_W = W + static_cast<int64_t>(nt) * 16 * K;
-  uint8_t lo_arr[16], nib_arr[16];
-#pragma unroll
-  for (int ks = 0; ks < 2; ++ks) {
-    int ko = kt * 32 + ks * 16;
-    int ns[8] = {r, r, r, r, r + 8, r + 8, r + 8, r + 8};
-    int ks_idx[8] = {ko + 2 * c,     ko + 2 * c + 1, ko + 2 * c + 8,
-                     ko + 2 * c + 9, ko + 2 * c,     ko + 2 * c + 1,
-                     ko + 2 * c + 8, ko + 2 * c + 9};
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      uint16_t u = tile_W[static_cast<int64_t>(ns[j]) * K + ks_idx[j]];
-      int8_t idx = tmap[(u >> 8) & 0x7F];
-      int p = ks * 8 + j;
-      if (idx >= 0) {
-        lo_arr[p] = static_cast<uint8_t>(u & 0xFFu);
-        nib_arr[p] = static_cast<uint8_t>((((u >> 15) & 1u) << 3) |
-                                          static_cast<uint8_t>(idx));
-      } else {
-        lo_arr[p] = 0;
-        uint8_t sgn = (tmap[0] == 0) ? 0 : static_cast<uint8_t>((u >> 15) & 1u);
-        nib_arr[p] = static_cast<uint8_t>(sgn << 3);
-      }
-    }
-  }
-  uint4 lo_v;
-  std::memcpy(&lo_v, lo_arr, 16);
-  reinterpret_cast<uint4 *>(lo_out)[tile_idx * 32 + lane] = lo_v;
-  uint32_t hx = 0, hy = 0;
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    hx |= (static_cast<uint32_t>(nib_arr[j] & 0xFu)) << (4 * j);
-    hy |= (static_cast<uint32_t>(nib_arr[8 + j] & 0xFu)) << (4 * j);
-  }
-  reinterpret_cast<uint2 *>(hi_out)[tile_idx * 32 + lane] = make_uint2(hx, hy);
-}
-
 // ============================================================================
-// 2. Coalesced Unpackers (for large-M prefill fallback without doubling VRAM)
+// 2. Coalesced W13 Unpacker (for large-M prefill fallback without doubling
+// VRAM)
 // ============================================================================
 __global__ void unpack_w1_inter_to_bf16_kernel(
     const uint4 *__restrict__ lo_in, const uint2 *__restrict__ hi_in,
@@ -256,7 +149,7 @@ __global__ void unpack_w1_inter_to_bf16_kernel(
 
 #pragma unroll
   for (int gu = 0; gu < 2; ++gu) {
-    uint2 lut = inter_luts[e_nth * 2 + gu];
+    uint2 lut = inter_luts[static_cast<int64_t>(e_nth) * 2 + gu];
     int64_t in_idx =
         ((static_cast<int64_t>(e_nth) * num_kt + kt) * 2 + gu) * 32 + lane;
     uint4 lo = lo_in[in_idx];
@@ -292,58 +185,6 @@ __global__ void unpack_w1_inter_to_bf16_kernel(
       W_out[(row_base + rr) * k_vec_stride + kt * 4 + cc] = s4[idx];
     }
     __syncwarp();
-  }
-}
-
-__global__ void unpack_plain_to_bf16_kernel(const uint4 *__restrict__ lo_in,
-                                            const uint2 *__restrict__ hi_in,
-                                            const uint2 *__restrict__ tile_luts,
-                                            uint4 *__restrict__ W_out,
-                                            int total_nt, int K) {
-  const int num_kt = K >> 5;
-  const int nt = blockIdx.x;
-  const int kt = blockIdx.y * 4 + (threadIdx.x >> 5);
-  if (kt >= num_kt)
-    return;
-  const int wid = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int r = lane >> 2, c = lane & 3;
-
-  __shared__ uint32_t smem[4][16][16];
-  const int k_vec_stride = K >> 3;
-
-  uint2 lut = tile_luts[nt];
-  int64_t in_idx = (static_cast<int64_t>(nt) * num_kt + kt) * 32 + lane;
-  uint4 lo = lo_in[in_idx];
-  uint2 hi = hi_in[in_idx];
-
-  uint32_t h0 = __byte_perm(lut.x, lut.y, (hi.x) & 0x7777u) |
-                __byte_perm(0x00008000u, 0u, (hi.x >> 3) & 0x1111u);
-  uint32_t h1 = __byte_perm(lut.x, lut.y, (hi.x >> 16) & 0x7777u) |
-                __byte_perm(0x00008000u, 0u, (hi.x >> 19) & 0x1111u);
-  uint32_t h2 = __byte_perm(lut.x, lut.y, (hi.y) & 0x7777u) |
-                __byte_perm(0x00008000u, 0u, (hi.y >> 3) & 0x1111u);
-  uint32_t h3 = __byte_perm(lut.x, lut.y, (hi.y >> 16) & 0x7777u) |
-                __byte_perm(0x00008000u, 0u, (hi.y >> 19) & 0x1111u);
-
-  smem[wid][r][c] = __byte_perm(lo.x, h0, 0x5140u);
-  smem[wid][r][c + 4] = __byte_perm(lo.x, h0, 0x7362u);
-  smem[wid][r + 8][c] = __byte_perm(lo.y, h1, 0x5140u);
-  smem[wid][r + 8][c + 4] = __byte_perm(lo.y, h1, 0x7362u);
-  smem[wid][r][c + 8] = __byte_perm(lo.z, h2, 0x5140u);
-  smem[wid][r][c + 12] = __byte_perm(lo.z, h2, 0x7362u);
-  smem[wid][r + 8][c + 8] = __byte_perm(lo.w, h3, 0x5140u);
-  smem[wid][r + 8][c + 12] = __byte_perm(lo.w, h3, 0x7362u);
-  __syncwarp();
-
-  int64_t row_base = static_cast<int64_t>(nt) * 16;
-  const uint4 *s4 = reinterpret_cast<const uint4 *>(smem[wid]);
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    int idx = p * 32 + lane;
-    int rr = idx >> 2;
-    int cc = idx & 3;
-    W_out[(row_base + rr) * k_vec_stride + kt * 4 + cc] = s4[idx];
   }
 }
 
@@ -1135,7 +976,7 @@ void unpack_moe_w1_inter_to_bf16_cuda(torch::Tensor lo, torch::Tensor hi,
   int64_t K64 = dst.size(2);
   TORCH_CHECK(E64 > 0 && N64 > 0 && K64 > 0 && N64 % 256 == 0 &&
                   K64 % 256 == 0 && (K64 / 32 + 3) / 4 <= 65535 &&
-                  E64 * (N64 / 32) <= INT32_MAX,
+                  N64 <= INT32_MAX && E64 * (N64 / 16) <= INT32_MAX,
               "dst must satisfy E>0, (2*I)%256==0, H%256==0, and valid grid "
               "dimensions");
   int E = static_cast<int>(E64);
@@ -1149,6 +990,11 @@ void unpack_moe_w1_inter_to_bf16_cuda(torch::Tensor lo, torch::Tensor hi,
   TORCH_CHECK(lo.numel() == expected_lo && hi.numel() == expected_hi &&
                   luts.numel() == expected_luts,
               "Packed W13 tensor sizes do not match dst shape");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(lo.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(hi.data_ptr()) % 8 == 0 &&
+                  reinterpret_cast<uintptr_t>(luts.data_ptr()) % 8 == 0,
+              "unpack_moe_w1_inter_to_bf16_cuda requires 16-byte aligned lo "
+              "and 8-byte aligned hi/luts");
   dim3 grid(E * nt_half, (num_kt + 3) / 4);
   unpack_w1_inter_to_bf16_kernel<<<grid, 128, 0,
                                    at::cuda::getCurrentCUDAStream()>>>(
@@ -1157,6 +1003,9 @@ void unpack_moe_w1_inter_to_bf16_cuda(torch::Tensor lo, torch::Tensor hi,
       reinterpret_cast<const uint2 *>(luts.data_ptr()),
       reinterpret_cast<uint4 *>(dst.data_ptr()), E, N_half, K);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (!dst.is_inference()) {
+    dst.unsafeGetTensorImpl()->bump_version();
+  }
 }
 
 void unpack_moe_w2_to_bf16_cuda(torch::Tensor lo, torch::Tensor hi,
@@ -1194,6 +1043,11 @@ void unpack_moe_w2_to_bf16_cuda(torch::Tensor lo, torch::Tensor hi,
   TORCH_CHECK(lo.numel() == expected_lo && hi.numel() == expected_hi &&
                   luts.numel() == expected_luts,
               "Packed W2 tensor sizes do not match dst shape");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(lo.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(hi.data_ptr()) % 8 == 0 &&
+                  reinterpret_cast<uintptr_t>(luts.data_ptr()) % 8 == 0,
+              "unpack_moe_w2_to_bf16_cuda requires 16-byte aligned lo and "
+              "8-byte aligned hi/luts");
   dim3 grid(total_nt, (num_kt + 3) / 4);
   unpack_plain_to_bf16_kernel<<<grid, 128, 0,
                                 at::cuda::getCurrentCUDAStream()>>>(
@@ -1202,6 +1056,9 @@ void unpack_moe_w2_to_bf16_cuda(torch::Tensor lo, torch::Tensor hi,
       reinterpret_cast<const uint2 *>(luts.data_ptr()),
       reinterpret_cast<uint4 *>(dst.data_ptr()), total_nt, K);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (!dst.is_inference()) {
+    dst.unsafeGetTensorImpl()->bump_version();
+  }
 }
 
 void moe_12bit_forward_cuda(torch::Tensor A, torch::Tensor w1_lo,
@@ -1219,8 +1076,15 @@ void moe_12bit_forward_cuda(torch::Tensor A, torch::Tensor w1_lo,
                   output.size(0) == A.size(0) && output.size(1) == A.size(1),
               "output must be contiguous 2D CUDA BF16 matching A shape");
   TORCH_CHECK(reinterpret_cast<uintptr_t>(A.data_ptr()) % 16 == 0 &&
-                  reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
-              "A and output must be 16-byte aligned");
+                  reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(w1_lo.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(w2_lo.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(w1_hi.data_ptr()) % 8 == 0 &&
+                  reinterpret_cast<uintptr_t>(w1_luts.data_ptr()) % 8 == 0 &&
+                  reinterpret_cast<uintptr_t>(w2_hi.data_ptr()) % 8 == 0 &&
+                  reinterpret_cast<uintptr_t>(w2_luts.data_ptr()) % 8 == 0,
+              "moe_12bit_forward_cuda requires 16-byte aligned A/output/lo "
+              "and 8-byte aligned hi/luts");
   TORCH_CHECK(
       w1_lo.is_cuda() && w1_hi.is_cuda() && w1_luts.is_cuda() &&
           w2_lo.is_cuda() && w2_hi.is_cuda() && w2_luts.is_cuda() &&
@@ -1362,6 +1226,9 @@ void moe_12bit_forward_cuda(torch::Tensor A, torch::Tensor w1_lo,
       reinterpret_cast<uint4 *>(output.data_ptr()), M, h_vecs, topk,
       static_cast<float>(routed_scaling_factor));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (!output.is_inference()) {
+    output.unsafeGetTensorImpl()->bump_version();
+  }
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

@@ -18,6 +18,7 @@ import torch
 from ..gemm.bf16_12bit import (
     DEFAULT_MAX_ABS_DROP_ERR,
     DEFAULT_MAX_REL_L2_ERR,
+    _tensors_overlap,
     verify_12bit_accuracy,
 )
 from ..jit import csrc_path, load_cuda_extension
@@ -82,6 +83,21 @@ def supports_moe_shape(num_experts: int, inter_dim: int, hidden_size: int) -> bo
     )
 
 
+def _overlaps_packed_moe(t: torch.Tensor, packed: PackedMoeBF16_12Bit) -> bool:
+    return any(
+        _tensors_overlap(t, buf)
+        for buf in (
+            packed.w1_lo,
+            packed.w1_hi,
+            packed.w1_luts,
+            packed.w2_lo,
+            packed.w2_hi,
+            packed.w2_luts,
+        )
+    )
+
+
+@torch.no_grad()
 def pack_moe(
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -148,6 +164,7 @@ def pack_moe(
 
 def _validate_unpack_dst(
     dst: torch.Tensor,
+    packed: PackedMoeBF16_12Bit,
     expected_shape: tuple[int, int, int],
     device: torch.device,
     name: str,
@@ -156,16 +173,20 @@ def _validate_unpack_dst(
         not dst.is_cuda
         or dst.device != device
         or dst.dtype != torch.bfloat16
+        or dst.requires_grad
         or tuple(dst.shape) != expected_shape
         or not dst.is_contiguous()
         or (dst.data_ptr() % 16) != 0
     ):
         raise ValueError(
-            f"{name} must be a contiguous 16B-aligned CUDA BF16 tensor on "
-            f"{device} with shape {expected_shape}"
+            f"{name} must be a non-grad contiguous 16B-aligned CUDA BF16 "
+            f"tensor on {device} with shape {expected_shape}"
         )
+    if _overlaps_packed_moe(dst, packed):
+        raise ValueError(f"{name} must not overlap packed MoE weight buffers")
 
 
+@torch.no_grad()
 def unpack_moe(
     packed: PackedMoeBF16_12Bit,
     *,
@@ -178,6 +199,14 @@ def unpack_moe(
     mod = _get_moe_mod()
     if mod is None:
         raise RuntimeError("sinian_ops bf16_12bit_moe CUDA extension is unavailable")
+    if (
+        unpack_w13
+        and unpack_w2
+        and w13_dst is not None
+        and w2_dst is not None
+        and _tensors_overlap(w13_dst, w2_dst)
+    ):
+        raise ValueError("unpack_moe: w13_dst and w2_dst must not overlap")
     out_w13: Optional[torch.Tensor] = None
     out_w2: Optional[torch.Tensor] = None
     if unpack_w13:
@@ -186,7 +215,9 @@ def unpack_moe(
                 packed.w13_shape, dtype=torch.bfloat16, device=packed.device
             )
         else:
-            _validate_unpack_dst(w13_dst, packed.w13_shape, packed.device, "w13_dst")
+            _validate_unpack_dst(
+                w13_dst, packed, packed.w13_shape, packed.device, "w13_dst"
+            )
             out_w13 = w13_dst
         mod.unpack_moe_w1_inter_to_bf16_cuda(
             packed.w1_lo, packed.w1_hi, packed.w1_luts, out_w13
@@ -197,7 +228,9 @@ def unpack_moe(
                 packed.w2_shape, dtype=torch.bfloat16, device=packed.device
             )
         else:
-            _validate_unpack_dst(w2_dst, packed.w2_shape, packed.device, "w2_dst")
+            _validate_unpack_dst(
+                w2_dst, packed, packed.w2_shape, packed.device, "w2_dst"
+            )
             out_w2 = w2_dst
         mod.unpack_moe_w2_to_bf16_cuda(
             packed.w2_lo, packed.w2_hi, packed.w2_luts, out_w2
@@ -248,15 +281,20 @@ def moe_bf16_w12bit(
     topk = int(topk_ids.shape[1])
     if topk < 1 or m * topk > 16 * packed.num_experts:
         return None
-    if out is not None and (
-        not out.is_cuda
-        or out.device != x.device
-        or out.dtype != torch.bfloat16
-        or out.ndim != 2
-        or tuple(out.shape) != (m, hidden_size)
-        or out.requires_grad
-    ):
-        return None
+    if out is not None:
+        if (
+            not out.is_cuda
+            or out.device != x.device
+            or out.dtype != torch.bfloat16
+            or out.ndim != 2
+            or tuple(out.shape) != (m, hidden_size)
+            or out.requires_grad
+        ):
+            return None
+        if _overlaps_packed_moe(out, packed):
+            raise ValueError(
+                "moe_bf16_w12bit: `out` must not overlap packed MoE weight buffers"
+            )
 
     if apply_router_weight_on_input:
         if topk != 1:
@@ -283,7 +321,12 @@ def moe_bf16_w12bit(
         return None
 
     can_write_out_directly = (
-        out is not None and out.is_contiguous() and (out.data_ptr() % 16) == 0
+        out is not None
+        and out.is_contiguous()
+        and (out.data_ptr() % 16) == 0
+        and not _tensors_overlap(out, x_in)
+        and not _tensors_overlap(out, tids_i32)
+        and not _tensors_overlap(out, tw_f32)
     )
     dst = (
         out
